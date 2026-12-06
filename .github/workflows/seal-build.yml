@@ -1,0 +1,87 @@
+# Build and test commons-io with the project's own Maven build (pom.xml +
+# commons-parent 15). Upstream ships no GitHub Actions CI; this workflow
+# reproduces `mvn package` (compile at source/target 1.5, surefire suite,
+# bundle manifest, jar) on a GitHub runner.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.3.9
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8 (javac -source/-target 1.5)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}-${{ runner.os }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" -o /tmp/maven.tgz
+          tar -xzf /tmp/maven.tgz -C ~
+
+      - name: Put Maven on PATH
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test
+        run: |
+          mvn -v
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -V -Dtest="${{ inputs.test-filter }}" -DfailIfNoTests=false clean package
+          else
+            mvn -B -V clean package
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(target/surefire-reports/TEST-*.xml)
+          total=0; fail=0; err=0; skip=0
+          for f in "${files[@]}"; do
+            line=$(grep -m1 -o '<testsuite[^>]*>' "$f")
+            t=$(echo "$line" | grep -o ' tests="[0-9]*"' | grep -o '[0-9]*'); total=$((total + ${t:-0}))
+            x=$(echo "$line" | grep -o ' failures="[0-9]*"' | grep -o '[0-9]*'); fail=$((fail + ${x:-0}))
+            x=$(echo "$line" | grep -o ' errors="[0-9]*"' | grep -o '[0-9]*'); err=$((err + ${x:-0}))
+            x=$(echo "$line" | grep -o ' skipped="[0-9]*"' | grep -o '[0-9]*'); skip=$((skip + ${x:-0}))
+          done
+          echo "Surefire suites: ${#files[@]}"
+          echo "Tests run: $total, Failures: $fail, Errors: $err, Skipped: $skip, Passed: $((total - fail - err - skip))"
+          echo "Skipped tests (with reason):"
+          found=0
+          for f in "${files[@]}"; do
+            if grep -q '<skipped' "$f"; then
+              found=1
+              grep -B1 '<skipped' "$f" | grep -o 'classname="[^"]*" name="[^"]*"\|name="[^"]*" classname="[^"]*"' | sed 's/^/  SKIPPED /'
+            fi
+          done
+          [ "$found" = 0 ] && echo "  none"
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jar
+          path: target/commons-io-*.jar
+          if-no-files-found: error
